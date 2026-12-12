@@ -70,6 +70,26 @@ def _pg_admin():
     return admin_url, create_engine(admin_url, isolation_level="AUTOCOMMIT")
 
 
+def _pg_check():
+    """With JARO_TEST_POSTGRES_URL set the run was asked for PostgreSQL: if
+    the server is not reachable, stop once with a clear message rather than
+    erroring every test or quietly falling back to SQLite."""
+    from sqlalchemy.exc import OperationalError
+
+    _admin_url, admin = _pg_admin()
+    try:
+        admin.connect().close()
+    except OperationalError as exc:
+        pytest.exit(f"JARO_TEST_POSTGRES_URL is set but the server is not reachable: {exc.orig}",
+                    returncode=2)
+    finally:
+        admin.dispose()
+
+
+if PG_URL:
+    _pg_check()
+
+
 def _pg_create():
     """Create a uniquely named scratch database; return (url string, drop callable)."""
     admin_url, admin = _pg_admin()
