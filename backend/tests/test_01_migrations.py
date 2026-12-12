@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import timedelta
 
 import pytest
 import sqlalchemy as sa
@@ -80,25 +81,28 @@ def _insert_live_rows(db_url: str):
     engine = sa.create_engine(db_url)
     try:
         with engine.begin() as conn:
-            now = utcnow().replace(tzinfo=None).isoformat(sep=" ")
+            now_dt = utcnow().replace(tzinfo=None)
+            now = now_dt.isoformat(sep=" ")
+            later = {"week": (now_dt + timedelta(days=7)).isoformat(sep=" "),
+                     "half_hour": (now_dt + timedelta(minutes=30)).isoformat(sep=" ")}
             conn.execute(
                 sa.text(
                     "INSERT INTO portal_invitations (id, email, client_name, token_hash, status,"
                     " created_at, expires_at) VALUES (:id, :email, :name, :th, 'emailed', :now,"
-                    " datetime(:now, '+7 days'))"
+                    " :week)"
                 ),
                 {"id": new_uuid7(), "email": "client@example.com", "name": "Test Client",
-                 "th": "ab" * 32, "now": now},
+                 "th": "ab" * 32, "now": now, "week": later["week"]},
             )
             conn.execute(
                 sa.text(
                     "INSERT INTO bookings (id, reference_number, event_code, slot_start, slot_end,"
                     " guest_timezone, guest_name, guest_email, status, payload_hash, created_at,"
                     " updated_at) VALUES (:id, 'JARO-2026-000001', 'free-30-min-consultation',"
-                    " :now, datetime(:now, '+30 minutes'), 'America/Vancouver', 'Guest',"
+                    " :now, :half_hour, 'America/Vancouver', 'Guest',"
                     " 'guest@example.com', 'pending_verification', :ph, :now, :now)"
                 ),
-                {"id": new_uuid7(), "ph": "cd" * 32, "now": now},
+                {"id": new_uuid7(), "ph": "cd" * 32, "now": now, "half_hour": later["half_hour"]},
             )
     finally:
         engine.dispose()
