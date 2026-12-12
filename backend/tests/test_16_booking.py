@@ -405,6 +405,17 @@ def test_4_code_lifecycle(committed_client, app):
     assert r.status_code == 422 and r.json()["code"] == "invalid_code"
 
 
+def test_4c_verify_response_echoes_masked_email(committed_client, app):
+    """The verify step's success body carries the masked address the
+    frontend shows ("Email verified (j•••@example.com)", booking.js), as the
+    stub backend returns it; never the raw address."""
+    c = committed_client
+    info, _ = _intent(c, app, email="maskme@example.com", slot=_next_slot(days_out=12, hour=10))
+    r = _verify(c, info["intent_id"], _code_for(app, info["intent_id"]))
+    assert r.status_code == 200, r.text
+    assert r.json() == {"verified": True, "email_masked": "m•••@example.com"}
+
+
 def _code_rows(app, intent_id):
     db = _fresh_db(app)
     try:

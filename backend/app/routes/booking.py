@@ -254,6 +254,7 @@ def booking_verify_code(intent_id: str, body: VerifyCodeRequest, request: Reques
         )
         if outcome.ok:
             booking.code_verified_at = utcnow()
+            email_masked = booking_lib.mask_email(booking.guest_email)
         vdb.commit()
     except Exception:
         vdb.rollback()
@@ -269,7 +270,7 @@ def booking_verify_code(intent_id: str, body: VerifyCodeRequest, request: Reques
             "invalid_code", None,
             [{"field": "code", "message": "That code isn't right. Check the code and try again."}],
         )
-    return {"verified": True}
+    return {"verified": True, "email_masked": email_masked}
 
 
 @router.post(
