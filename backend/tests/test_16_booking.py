@@ -416,6 +416,60 @@ def test_4c_verify_response_echoes_masked_email(committed_client, app):
     assert r.json() == {"verified": True, "email_masked": "m•••@example.com"}
 
 
+def _age_codes_past_cooldown(app, intent_id):
+    db = _fresh_db(app)
+    try:
+        db.execute(text("UPDATE sms_codes SET created_at = :past WHERE booking_id = :bid"),
+                   {"past": utcnow() - timedelta(seconds=61), "bid": intent_id})
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_4d_two_pending_intents_one_email_each_keep_their_code(committed_client, app):
+    """Codes are intent-scoped (DECISIONS-backend.md item 2): a second
+    pending intent for the same email must not kill the first intent's code,
+    a code only ever verifies its own intent, and resend supersedes only the
+    resent intent's own earlier code."""
+    c = committed_client
+    # Two intents, same email (e.g. two tabs): both codes verify.
+    a, _ = _intent(c, app, email="twotabs@example.com", slot=_next_slot(days_out=13, hour=10))
+    b, _ = _intent(c, app, email="twotabs@example.com", slot=_next_slot(days_out=13, hour=11))
+    code_a, code_b = _code_for(app, a["intent_id"]), _code_for(app, b["intent_id"])
+    r = _verify(c, a["intent_id"], code_a)
+    assert r.status_code == 200, r.text
+    r = _verify(c, b["intent_id"], code_b)
+    assert r.status_code == 200, r.text
+
+    # A code never verifies another intent; the miss counts against the
+    # intent it was submitted to.
+    d1, _ = _intent(c, app, email="cross@example.com", slot=_next_slot(days_out=13, hour=12))
+    d2, _ = _intent(c, app, email="cross@example.com", slot=_next_slot(days_out=13, hour=13))
+    code_d1, code_d2 = _code_for(app, d1["intent_id"]), _code_for(app, d2["intent_id"])
+    if code_d2 != code_d1:
+        r = _verify(c, d1["intent_id"], code_d2)
+        assert r.status_code == 422 and r.json()["code"] == "invalid_code"
+        assert _code_rows(app, d1["intent_id"])[-1][1] == 1
+
+    # Resend on d1: d1's old code dies, d2's code is untouched.
+    _age_codes_past_cooldown(app, d1["intent_id"])
+    r = c.post(f"/api/v1/booking/intents/{d1['intent_id']}/resend-code")
+    assert r.status_code == 200, r.text
+    new_d1 = _code_for(app, d1["intent_id"], send_no=2)
+    # Verify only ever reads an intent's newest row, so supersede is pinned
+    # on the rows: d1's old code is consumed, its new one and d2's are live.
+    (old_used, _), (new_used, _) = _code_rows(app, d1["intent_id"])
+    assert old_used is not None and new_used is None
+    assert _code_rows(app, d2["intent_id"])[0][0] is None
+    if new_d1 != code_d1:
+        r = _verify(c, d1["intent_id"], code_d1)
+        assert r.status_code == 422 and r.json()["code"] == "invalid_code"
+    r = _verify(c, d2["intent_id"], code_d2)
+    assert r.status_code == 200, r.text
+    r = _verify(c, d1["intent_id"], new_d1)
+    assert r.status_code == 200, r.text
+
+
 def _code_rows(app, intent_id):
     db = _fresh_db(app)
     try:
@@ -468,18 +522,9 @@ def test_4b_used_code_is_a_replay_even_after_it_expires(committed_client, app):
     finally:
         db.close()
 
-    # Superseded code: a second intent for the same mailbox issues a code,
-    # which supersedes (consumes) the first intent's live code. The first
-    # intent's newest row is then a consumed, never-used code.
-    a, _ = _intent(c, app, email="code4f@example.com", slot=_next_slot(days_out=11, hour=11))
-    code_a = _code_for(app, a["intent_id"])
-    _intent(c, app, email="code4f@example.com", slot=_next_slot(days_out=11, hour=12))
-    superseded_at = _code_rows(app, a["intent_id"])[0][0]
-    assert superseded_at is not None
-    _expire_codes(app, a["intent_id"])
-    r = _verify(c, a["intent_id"], code_a)
-    assert r.status_code == 422 and r.json()["code"] == "invalid_code", r.text
-    assert _code_rows(app, a["intent_id"])[0][0] == superseded_at
+    # A superseded code is never the candidate: codes are superseded only by
+    # a newer code of the same intent (resend), which is then the newest row
+    # (test_4d). The consumed-then-expired rule itself is pinned in test_10.
 
     # Killed code after expiry: still 429 (the attempts check comes first).
     k, _ = _intent(c, app, email="code4g@example.com", slot=_next_slot(days_out=11, hour=13))

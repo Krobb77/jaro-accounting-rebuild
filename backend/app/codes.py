@@ -56,17 +56,23 @@ def issue_code(
 ) -> str:
     """Issue a code; returns the RAW code (the caller delivers it).
 
-    Prior live codes for the same scope+target are superseded so only the
-    newest code is valid — resend never leaves two live codes.
+    Prior live codes of the same scope and the same owner (the booking, or
+    the user: the scope CHECK gives each row exactly one) are superseded so
+    only the newest code is valid — resend never leaves two live codes.
+    Not keyed by target: two pending booking intents for one email each
+    keep their own code (codes are intent-scoped, DECISIONS-backend.md
+    item 2).
     """
     thash = target_hash(target)
     raw = new_code()
     now = utcnow()
     if supersede_prior:
+        owner = (SmsCode.booking_id == booking_id if booking_id is not None
+                 else SmsCode.user_id == user_id)
         prior = db.execute(
             select(SmsCode).where(
                 SmsCode.scope == scope,
-                SmsCode.target_hash == thash,
+                owner,
                 SmsCode.consumed_at.is_(None),
             )
         ).scalars()

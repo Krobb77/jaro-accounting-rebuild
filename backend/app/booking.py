@@ -430,8 +430,9 @@ def get_config(db) -> dict:
 def issue_booking_code(db, *, booking_id: str, email: str,
                        enforce_cooldown: bool = True) -> tuple[str, int]:
     """Issue a fresh 6-digit code for the intent; returns (raw_code,
-    sends_used). Supersedes prior live codes for the same mailbox (F5:
-    resend never leaves two live codes)."""
+    sends_used). Supersedes this intent's prior live codes only (F5:
+    resend never leaves two live codes); another pending intent for the
+    same email keeps its own code."""
     sends_used = (
         db.execute(
             select(func.count())
