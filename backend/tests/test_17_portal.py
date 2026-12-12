@@ -121,9 +121,10 @@ def _clean_portal_tables(db_admin):
     tests count."""
     yield
     with db_admin.begin() as conn:
+        # Children before parents: PostgreSQL enforces the foreign keys.
         for table in (
-            "email_outbox",
             "outbox_attempts",
+            "email_outbox",
             "idempotency_replays",
             "audit_log",
             "sessions",
@@ -143,10 +144,13 @@ def _clean_portal_tables(db_admin):
         ):
             conn.execute(text(f"DELETE FROM {table}"))
         # invoice_series is seeded config: restore the default row.
+        # (INSERT ... WHERE NOT EXISTS rather than SQLite's INSERT OR IGNORE,
+        # so this also runs on PostgreSQL.)
         conn.execute(
             text(
-                "INSERT OR IGNORE INTO invoice_series (id, prefix, next_number)"
-                " VALUES ('default', 'JARO', 1)"
+                "INSERT INTO invoice_series (id, prefix, next_number)"
+                " SELECT 'default', 'JARO', 1"
+                " WHERE NOT EXISTS (SELECT 1 FROM invoice_series WHERE id = 'default')"
             )
         )
 
@@ -511,13 +515,11 @@ def test_17_04_stuffing_budgets(papp, committed_client, db_admin, monkeypatch):
 
         eng = _ce(str(papp.state.engine.url))
         try:
+            # From the model, not raw DDL: DATETIME is not a PostgreSQL type.
+            from app.models import RateWindow
+
             with eng.begin() as conn:
-                conn.execute(text(
-                    "CREATE TABLE IF NOT EXISTS rate_windows ("
-                    " key_hash VARCHAR(64) NOT NULL PRIMARY KEY,"
-                    " window_start DATETIME NOT NULL,"
-                    " window_seconds INTEGER NOT NULL,"
-                    " count INTEGER NOT NULL)"))
+                RateWindow.__table__.create(conn, checkfirst=True)
         finally:
             eng.dispose()
 
@@ -1613,12 +1615,19 @@ def test_17_17_migration_rehearsal(scratch_db_url):
     try:
         # scan_status default backfill: pre-existing rows would get 'unscanned'.
         with engine.begin() as conn:
+            # The document's owner must exist: portal_documents.user_id is a
+            # foreign key, which PostgreSQL enforces.
+            conn.execute(sa.text(
+                "INSERT INTO portal_users (id, role, email, display_name, password_hash,"
+                " status, failed_logins, must_change_password, created_at, updated_at)"
+                " VALUES ('user-seed-1', 'client', 'seed@example.com', 'Seed', 'x',"
+                " 'active', 0, :no, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"), {"no": False})
             conn.execute(sa.text(
                 "INSERT INTO portal_documents (id, user_id, original_filename,"
                 " object_key, byte_size, sha256, scan_status, type_code, mime,"
                 " uploaded_by, created_at) VALUES ('doc-seed-1', 'user-seed-1', 'a.pdf',"
                 " 'k', 10, 'ab', 'unscanned', 'other', 'application/pdf', 'client',"
-                " datetime('now'))"))
+                " CURRENT_TIMESTAMP)"))
             status = conn.execute(
                 sa.text("SELECT scan_status FROM portal_documents WHERE id='doc-seed-1'")
             ).scalar()
@@ -1632,13 +1641,15 @@ def test_17_17_migration_rehearsal(scratch_db_url):
             conn.execute(sa.text(
                 "INSERT INTO portal_invitations (id, email, client_name, token_hash,"
                 " status, created_at, expires_at) VALUES ('inv-seed-1', 's@example.com',"
-                " 'Seed', 'ab', 'emailed', datetime('now'), datetime('now', '+7 days'))"))
+                " 'Seed', 'ab', 'emailed', CURRENT_TIMESTAMP, :week)"),
+                {"week": (utcnow().replace(tzinfo=None) + timedelta(days=7)).isoformat(sep=" ")})
         with pytest.raises(RuntimeError, match="B1 fail-closed downgrade refused"):
             alembic_command.downgrade(cfg, "base")
         # Clean the seed rows → downgrade succeeds → upgrade restores.
         with engine.begin() as conn:
             conn.execute(sa.text("DELETE FROM portal_documents WHERE id='doc-seed-1'"))
             conn.execute(sa.text("DELETE FROM portal_invitations WHERE id='inv-seed-1'"))
+            conn.execute(sa.text("DELETE FROM portal_users WHERE id='user-seed-1'"))
         alembic_command.downgrade(cfg, "base")
         alembic_command.upgrade(cfg, "head")
         with engine.begin() as conn:
