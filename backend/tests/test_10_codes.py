@@ -13,10 +13,12 @@ from datetime import timedelta
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from sqlalchemy import select as sa_select
 from sqlalchemy import text as sa_text
 
 from app import advisory, codes  # noqa: E402
 from app.db import utcnow  # noqa: E402
+from app.models import SmsCode  # noqa: E402
 
 
 def _locks():
@@ -65,6 +67,21 @@ def test_expired_code_rejected(db):
     r = codes.verify_code(db, scope="mfa_sms", target="+17782274891",
                           code=raw, lock_backend=_locks())
     assert not r.ok and r.reason == "code_expired"
+
+
+def test_check_candidate_consumed_wins_over_expired(db):
+    """The per-row rule: an already consumed row is ``code_consumed`` whatever
+    its age, and judging it never rewrites ``consumed_at``."""
+    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274892", user_id="u2",
+                           lock_backend=_locks())
+    row = db.execute(sa_select(SmsCode)).scalars().one()
+    used_at = utcnow() - timedelta(minutes=20)
+    row.consumed_at = used_at
+    row.expires_at = utcnow() - timedelta(minutes=5)
+    db.flush()
+    result = codes.check_candidate(db, row, raw, utcnow())
+    assert not result.ok and result.reason == "code_consumed"
+    assert row.consumed_at == used_at
 
 
 def test_code_storage_is_digest_only(db):

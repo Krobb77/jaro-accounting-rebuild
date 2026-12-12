@@ -128,18 +128,20 @@ def verify_code(
 def check_candidate(db, row: SmsCode, code: str, now) -> CodeResult:
     """Judge one candidate code row: the per-row rule shared by every lookup.
 
-    The caller owns the lookup and holds its advisory lock. Expired -> consume
-    and ``code_expired``; already consumed -> ``code_consumed``; wrong guess ->
+    The caller owns the lookup and holds its advisory lock. Already consumed
+    (used, superseded or killed) -> ``code_consumed`` whatever its age: a used
+    code is a replay, and its ``consumed_at`` keeps the moment it was really
+    consumed. Expired -> consume and ``code_expired``; wrong guess ->
     ``attempts += 1``, and the guess that reaches ``max_attempts`` kills the
     code (``code_attempts_exceeded``); otherwise ``invalid_code``. Right guess
     -> consume and ``ok``.
     """
+    if row.consumed_at is not None:
+        return CodeResult(False, "code_consumed")
     if row.expires_at <= now:
         row.consumed_at = now
         db.flush()
         return CodeResult(False, "code_expired")
-    if row.consumed_at is not None:
-        return CodeResult(False, "code_consumed")
     if not constant_time_compare(code_digest(code.strip()), row.code_hash):
         row.attempts += 1
         if row.attempts >= row.max_attempts:

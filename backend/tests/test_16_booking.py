@@ -405,6 +405,82 @@ def test_4_code_lifecycle(committed_client, app):
     assert r.status_code == 422 and r.json()["code"] == "invalid_code"
 
 
+def _code_rows(app, intent_id):
+    db = _fresh_db(app)
+    try:
+        return [
+            (r.consumed_at, r.attempts)
+            for r in db.execute(
+                select(SmsCode).where(SmsCode.booking_id == intent_id)
+                .order_by(SmsCode.created_at)
+            ).scalars()
+        ]
+    finally:
+        db.close()
+
+
+def _expire_codes(app, intent_id):
+    db = _fresh_db(app)
+    try:
+        db.execute(text("UPDATE sms_codes SET expires_at = :past WHERE booking_id = :bid"),
+                   {"past": utcnow() - timedelta(minutes=1), "bid": intent_id})
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_4b_used_code_is_a_replay_even_after_it_expires(committed_client, app):
+    """A consumed code is a replay whatever its age: 422 invalid_code (as
+    within the TTL), never 410, and its consumed_at is left as the moment it
+    was really used. The intent hold (15 min) outlives the code TTL (10 min),
+    so this is reachable through the route without backdating the intent."""
+    c = committed_client
+
+    # Verified code re-submitted after the code TTL.
+    info, _ = _intent(c, app, email="code4e@example.com", slot=_next_slot(days_out=11, hour=10))
+    iid = info["intent_id"]
+    code = _code_for(app, iid)
+    assert _verify(c, iid, code).status_code == 200
+    used_at = _code_rows(app, iid)[0][0]
+    db = _fresh_db(app)
+    try:
+        verified_at = db.get(Booking, iid).code_verified_at
+    finally:
+        db.close()
+    _expire_codes(app, iid)
+    r = _verify(c, iid, code)
+    assert r.status_code == 422 and r.json()["code"] == "invalid_code", r.text
+    assert _code_rows(app, iid)[0][0] == used_at
+    db = _fresh_db(app)
+    try:
+        assert db.get(Booking, iid).code_verified_at == verified_at
+    finally:
+        db.close()
+
+    # Superseded code: a second intent for the same mailbox issues a code,
+    # which supersedes (consumes) the first intent's live code. The first
+    # intent's newest row is then a consumed, never-used code.
+    a, _ = _intent(c, app, email="code4f@example.com", slot=_next_slot(days_out=11, hour=11))
+    code_a = _code_for(app, a["intent_id"])
+    _intent(c, app, email="code4f@example.com", slot=_next_slot(days_out=11, hour=12))
+    superseded_at = _code_rows(app, a["intent_id"])[0][0]
+    assert superseded_at is not None
+    _expire_codes(app, a["intent_id"])
+    r = _verify(c, a["intent_id"], code_a)
+    assert r.status_code == 422 and r.json()["code"] == "invalid_code", r.text
+    assert _code_rows(app, a["intent_id"])[0][0] == superseded_at
+
+    # Killed code after expiry: still 429 (the attempts check comes first).
+    k, _ = _intent(c, app, email="code4g@example.com", slot=_next_slot(days_out=11, hour=13))
+    for _ in range(5):
+        _verify(c, k["intent_id"], "000000")
+    killed_at = _code_rows(app, k["intent_id"])[0][0]
+    _expire_codes(app, k["intent_id"])
+    r = _verify(c, k["intent_id"], _code_for(app, k["intent_id"]))
+    assert r.status_code == 429 and r.json()["code"] == "code_attempts_exceeded"
+    assert _code_rows(app, k["intent_id"])[0][0] == killed_at
+
+
 # DONE-5: confirm happy path ------------------------------------------------------
 
 def test_5_confirm_happy_path(committed_client, app):
