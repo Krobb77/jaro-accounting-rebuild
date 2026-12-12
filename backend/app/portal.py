@@ -1947,8 +1947,11 @@ def issue_invoice(
     total = subtotal + tax_total
     # The advisory lock covers mint + row + PDF + commit (route-owned
     # commit happens inside the lock — booking-confirm precedent).
+    # Fresh snapshot for the mint (SQLite pins it at the first SELECT). The
+    # rollback must come BEFORE the lock: pg_advisory_xact_lock is released
+    # when the transaction ends, so a rollback after acquiring released it.
+    db.rollback()
     with advisory_lock(db, advisory.advisory_key("invoice-series", "default")):
-        db.rollback()  # fresh snapshot on SQLite (no-op on Postgres)
         number = _mint_invoice_number(db)
         row = Invoice(
             id=new_uuid7(), user_id=user.id, invoice_number=number,

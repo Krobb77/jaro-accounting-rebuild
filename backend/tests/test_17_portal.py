@@ -1539,6 +1539,47 @@ def test_17_15_invoices(papp, committed_client):
 # --- 17_16: invoice owner-question defaults (D-27; §3.5 #5) -----------------------
 
 
+def test_17_15b_concurrent_invoices_get_distinct_numbers(papp, committed_client):
+    """Two invoices issued at the same moment both succeed with consecutive
+    numbers. On PostgreSQL the invoice-series lock is pg_advisory_xact_lock;
+    a rollback taken after acquiring it released it, and the second issue
+    hit a 500 (same next_number minted twice)."""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from app import sessions as sessions_lib
+
+    _seed_terms(papp)
+    owner_id = _make_owner(papp)
+    oc = _owner_client(papp, committed_client, owner_id)
+    _c, user_id, _ = _onboard_client(papp, committed_client, oc, "concurrent.inv@example.com")
+    raw = oc.cookies.get(sessions_lib.COOKIE_NAME)
+    results = {}
+
+    def _issue(name):
+        with TestClient(papp, raise_server_exceptions=False) as tc:
+            tc.cookies.set(sessions_lib.COOKIE_NAME, raw)
+            results[name] = tc.post(
+                "/api/v1/admin/invoices",
+                json={"client_id": user_id, "due_at": None, "memo": "race",
+                      "lines": [{"description": "Tax preparation", "quantity": 1,
+                                 "unit_cents": 10000, "tax_rate_bps": 0}]},
+                headers={"Idempotency-Key": _idem_key()},
+            )
+
+    threads = [threading.Thread(target=_issue, args=(n,)) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    statuses = sorted(r.status_code for r in results.values())
+    assert statuses == [201, 201], [(k, v.status_code, v.text[:120]) for k, v in results.items()]
+    numbers = sorted(r.json()["invoice_number"] for r in results.values())
+    assert len(set(numbers)) == 2, numbers
+    assert int(numbers[1][-4:]) == int(numbers[0][-4:]) + 1, numbers
+
+
 def test_17_16_invoice_owner_defaults(papp, committed_client):
     """Q5 decisions wired: JARO-YYYY-NNNN numbering, Net-30 default due
     date, omitted per-line tax → GST 5% (500 bps), payment instructions
