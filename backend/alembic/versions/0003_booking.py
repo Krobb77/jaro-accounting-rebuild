@@ -157,5 +157,5 @@ def downgrade() -> None:
     refuse_if_live_rows(op, "bookings")
     drop_index_if_exists(op, "ix_calendar_blocks_source", "calendar_blocks")
     drop_index_if_exists(op, "ix_bookings_slot_active", "bookings")
-    for table in ("bookings", "calendar_blocks", "availability_rules", "event_types", "sms_codes"):
+    for table in ("sms_codes", "bookings", "calendar_blocks", "availability_rules", "event_types"):
         drop_table_if_exists(op, table)
