@@ -13,7 +13,7 @@ itself names, and DATABASE_URL is not read. The connecting role needs
 CREATEDB (citext is a trusted extension, so the database owner can create it).
 
 Each simulated request follows the verify route: its own session,
-``verify_booking_code`` (or ``verify_code``), set ``code_verified_at`` on ok,
+``verify_booking_code``, set ``code_verified_at`` on ok,
 then commit. The helper commits inside the lock (attempt counter and kill
 must survive the route's error response), which on PostgreSQL ends the
 transaction and so releases the xact-scoped lock early; these tests show
@@ -155,20 +155,6 @@ def _route_like_booking(sf, locks, booking_id, code):
         vdb.close()
 
 
-def _route_like_shared(sf, locks, target, code):
-    vdb = sf()
-    try:
-        result = codes.verify_code(vdb, scope="booking_verify", target=target, code=code,
-                                   lock_backend=locks)
-        vdb.commit()
-        return result.reason
-    except Exception:
-        vdb.rollback()
-        raise
-    finally:
-        vdb.close()
-
-
 def _row(sf, booking_id):
     s = sf()
     try:
@@ -202,42 +188,26 @@ def test_backend_is_postgres(pg_engine):
     assert isinstance(advisory.get_backend(pg_engine), advisory.PostgresAdvisoryLockBackend)
 
 
-@pytest.mark.parametrize("verify", ["booking", "shared"])
-def test_concurrent_wrong_guesses_count_exactly(pg_engine, sf, verify):
+def test_concurrent_wrong_guesses_count_exactly(pg_engine, sf):
     locks = advisory.get_backend(pg_engine)
     for _ in range(3):
-        bid, email, raw = _booking_with_code(sf)
-        if verify == "booking":
-            out = _concurrently(_route_like_booking,
-                                [(sf, locks, bid, _wrong(raw))] * THREADS)
-        else:
-            out = _concurrently(_route_like_shared,
-                                [(sf, locks, email, _wrong(raw))] * THREADS)
+        bid, _, raw = _booking_with_code(sf)
+        out = _concurrently(_route_like_booking, [(sf, locks, bid, _wrong(raw))] * THREADS)
         row = _row(sf, bid)
         assert row.attempts == min(THREADS, row.max_attempts)
         assert row.consumed_at is not None
-        # Four counted misses, then the kill; later requests meet a dead code
-        # (booking: the attempts pre-check; shared: no live row).
+        # Four counted misses, then the kill; later requests meet the dead
+        # code at the attempts pre-check and get the same answer.
         assert out.count("invalid_code") == row.max_attempts - 1
-        assert out.count("code_attempts_exceeded") >= 1
-        if verify == "shared":
-            assert out.count("code_attempts_exceeded") == 1
-            assert out.count("code_consumed") == THREADS - row.max_attempts
-        else:
-            assert out.count("code_attempts_exceeded") == THREADS - row.max_attempts + 1
+        assert out.count("code_attempts_exceeded") == THREADS - row.max_attempts + 1
         assert _advisory_locks_held(pg_engine) == 0
 
 
-@pytest.mark.parametrize("verify", ["booking", "shared"])
-def test_concurrent_right_code_verifies_once(pg_engine, sf, verify):
+def test_concurrent_right_code_verifies_once(pg_engine, sf):
     locks = advisory.get_backend(pg_engine)
     for _ in range(5):
-        bid, email, raw = _booking_with_code(sf)
-        if verify == "booking":
-            out = _concurrently(_route_like_booking, [(sf, locks, bid, raw)] * 2)
-            assert sorted(out) == ["invalid_code", "ok"]
-        else:
-            out = _concurrently(_route_like_shared, [(sf, locks, email, raw)] * 2)
-            assert sorted(out) == ["code_consumed", "ok"]
+        bid, _, raw = _booking_with_code(sf)
+        out = _concurrently(_route_like_booking, [(sf, locks, bid, raw)] * 2)
+        assert sorted(out) == ["invalid_code", "ok"]
         assert _row(sf, bid).attempts == 0
         assert _advisory_locks_held(pg_engine) == 0

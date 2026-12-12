@@ -2,8 +2,12 @@
 
 CSPRNG codes, 10-minute default TTL, SHA-256 digest storage, atomic
 single-use consume under an advisory lock, 5 attempts then dead. One table
-(``sms_codes``) serves booking verification, SMS 2FA fallback, and password
-reset — the scope column + CHECK matrix keeps the shapes separate (B4).
+(``sms_codes``); the scope column + CHECK matrix keeps the shapes separate
+(B4). Booking verification is the only user: the ``mfa_sms`` issue/verify
+path went with client 2FA (DECISIONS.md "Client 2FA removed entirely"), and
+password reset uses link tokens (``password_resets``). Callers do their own
+lookup under their own advisory lock and judge the row with
+``check_candidate``.
 """
 
 from __future__ import annotations
@@ -94,47 +98,11 @@ def issue_code(
     return raw
 
 
-def verify_code(
-    db,
-    *,
-    scope: str,
-    target: str,
-    code: str,
-    lock_backend: advisory.AdvisoryLockBackend,
-) -> CodeResult:
-    """Verify a code with advisory-lock atomic consume (F5).
-
-    The lock key covers scope+target so concurrent guesses serialize; the
-    newest live code is the only candidate. Wrong guesses increment
-    attempts; the 5th wrong guess kills the code.
-    """
-    thash = target_hash(target)
-    key = advisory.advisory_key("sms-code", scope, thash)
-    now = utcnow()
-    with lock_backend.acquire(db, key):
-        row = (
-            db.execute(
-                select(SmsCode)
-                .where(
-                    SmsCode.scope == scope,
-                    SmsCode.target_hash == thash,
-                    SmsCode.consumed_at.is_(None),
-                )
-                .order_by(SmsCode.created_at.desc())
-                .limit(1)
-            )
-            .scalars()
-            .first()
-        )
-        if row is None:
-            return CodeResult(False, "code_consumed")
-        return check_candidate(db, row, code, now)
-
-
 def check_candidate(db, row: SmsCode, code: str, now) -> CodeResult:
     """Judge one candidate code row: the per-row rule shared by every lookup.
 
-    The caller owns the lookup and holds its advisory lock. Already consumed
+    The caller owns the lookup and holds its advisory lock (booking's
+    ``verify_booking_code``: the newest row of the intent, any state). Already consumed
     (used, superseded or killed) -> ``code_consumed`` whatever its age: a used
     code is a replay, and its ``consumed_at`` keeps the moment it was really
     consumed. Expired -> consume and ``code_expired``; wrong guess ->

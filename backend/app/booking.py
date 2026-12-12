@@ -495,12 +495,11 @@ def verify_booking_code(db, *, booking_id: str, code: str,
     """Intent-scoped verification under an advisory lock (F5 atomic
     consume).
 
-    Why not ``codes.verify_code``: the shared helper is *target*-scoped
-    (one live code per mailbox), which would let two concurrent intents for
-    the same email cross-verify each other's codes. Booking verification
-    must be *intent*-scoped — only the newest live code for THIS booking
-    row verifies. The digest storage, advisory-lock atomicity, and
-    5-attempts-then-dead rules are the shared mechanism, reused here.
+    Intent-scoped, not target-scoped: a lookup by email would let two
+    pending intents for the same email cross-verify each other's codes
+    (DECISIONS-backend.md item 2). Only the newest code of THIS booking row
+    is a candidate; the per-row rule (expiry, replay, digest, 5 attempts
+    then dead) is ``codes.check_candidate``.
 
     No email argument: the booking id alone selects the code. The code's
     target is the booking's own ``guest_email`` (set once at intent
