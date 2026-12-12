@@ -489,7 +489,7 @@ class VerifyOutcome:
     code: str  # ok | invalid_code | code_expired | code_attempts_exceeded
 
 
-def verify_booking_code(db, *, booking_id: str, email: str, code: str,
+def verify_booking_code(db, *, booking_id: str, code: str,
                         lock_backend: advisory.AdvisoryLockBackend) -> VerifyOutcome:
     """Intent-scoped verification under an advisory lock (F5 atomic
     consume).
@@ -500,6 +500,11 @@ def verify_booking_code(db, *, booking_id: str, email: str, code: str,
     must be *intent*-scoped — only the newest live code for THIS booking
     row verifies. The digest storage, advisory-lock atomicity, and
     5-attempts-then-dead rules are the shared mechanism, reused here.
+
+    No email argument: the booking id alone selects the code. The code's
+    target is the booking's own ``guest_email`` (set once at intent
+    creation, the only address codes are issued to), so comparing it again
+    here could never fail.
     """
     now = utcnow()
     key = advisory.advisory_key("booking-verify", booking_id)

@@ -249,7 +249,7 @@ def booking_verify_code(intent_id: str, body: VerifyCodeRequest, request: Reques
     try:
         booking = booking_lib.load_intent(vdb, intent_id)
         outcome = booking_lib.verify_booking_code(
-            vdb, booking_id=booking.id, email=booking.guest_email, code=body.code,
+            vdb, booking_id=booking.id, code=body.code,
             lock_backend=_locks(request),
         )
         if outcome.ok:
