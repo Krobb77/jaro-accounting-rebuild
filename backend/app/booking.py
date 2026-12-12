@@ -432,7 +432,12 @@ def issue_booking_code(db, *, booking_id: str, email: str,
     """Issue a fresh 6-digit code for the intent; returns (raw_code,
     sends_used). Supersedes this intent's prior live codes only (F5:
     resend never leaves two live codes); another pending intent for the
-    same email keeps its own code."""
+    same email keeps its own code.
+
+    The send count, cooldown check and insert are a read-then-write: a
+    caller issuing for an existing intent must hold the "booking-code" lock
+    for it through the commit (see resend_code). create_intent needs none:
+    the intent row is new and invisible to every other transaction."""
     sends_used = (
         db.execute(
             select(func.count())
@@ -643,7 +648,12 @@ def create_intent(db, *, slot_start: datetime, guest_timezone: str, name: str,
 def resend_code(db, *, intent_id: str) -> dict:
     """Resend the 6-digit code: 60s cooldown, max 5 sends per intent
     (D-51). Each resend stages a distinct outbox intent (new dedup scope)
-    so the mail actually goes out again."""
+    so the mail actually goes out again.
+
+    Contract: the caller holds the per-intent "booking-code" advisory lock
+    and commits inside it (routes/booking.py booking_resend_code); the
+    count/cooldown checks in issue_booking_code are only race-free under
+    it."""
     booking = load_intent(db, intent_id)
     raw_code, sends_used = issue_booking_code(db, booking_id=booking.id, email=booking.guest_email)
     stage_code_email(

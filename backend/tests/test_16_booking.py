@@ -635,6 +635,109 @@ def test_6_slot_race_exactly_one_booking(committed_client, app):
         db.close()
 
 
+RESEND_RACERS = 6
+
+
+def _concurrent_resends(app, intent_id, n=RESEND_RACERS):
+    """n resend requests released together; returns the responses."""
+    from fastapi.testclient import TestClient
+
+    # The resend budget (rate_limits booking.intents, 10/h per route and
+    # source) is not what is under test: start each wave from zero.
+    db = _fresh_db(app)
+    try:
+        db.execute(text("DELETE FROM rate_windows"))
+        db.commit()
+    finally:
+        db.close()
+    barrier = threading.Barrier(n)
+    results = []
+
+    def _resend():
+        with TestClient(app, raise_server_exceptions=False) as tc:
+            barrier.wait()
+            results.append(tc.post(f"/api/v1/booking/intents/{intent_id}/resend-code"))
+
+    threads = [threading.Thread(target=_resend) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert len(results) == n
+    return results
+
+
+def _code_counts(app, intent_id):
+    """(sms_codes rows, live rows, booking_code mails) for the intent."""
+    db = _fresh_db(app)
+    try:
+        rows = db.execute(select(SmsCode).where(SmsCode.booking_id == intent_id)).scalars().all()
+        mails = db.execute(
+            select(func.count()).select_from(EmailOutbox).where(EmailOutbox.kind == "booking_code")
+        ).scalar()
+        return len(rows), sum(r.consumed_at is None for r in rows), mails
+    finally:
+        db.close()
+
+
+def _codes_of(results):
+    return sorted(r.json().get("code", "sent") if r.status_code != 200 else "sent"
+                  for r in results)
+
+
+def test_6b_concurrent_resends_issue_one_code(committed_client, app, monkeypatch):
+    """Concurrent resends on one intent past the cooldown: exactly one is
+    sent (one new code row, one queued mail); the rest get what a too-early
+    resend gets (429 resend_cooldown), or the send-cap 429 once the winner
+    used the last send; after the cap, none is sent."""
+    import time
+
+    from app import codes
+
+    # Widen the window between issue_booking_code's checks (send count,
+    # cooldown) and its insert, so that without the per-intent lock every
+    # racer passes the checks on every run; under the lock it only
+    # serializes them.
+    real_issue = codes.issue_code
+
+    def slow_issue(*a, **kw):
+        time.sleep(0.2)
+        return real_issue(*a, **kw)
+
+    monkeypatch.setattr(codes, "issue_code", slow_issue)
+    c = committed_client
+    info, _ = _intent(c, app, email="resendrace@example.com", slot=_next_slot(days_out=14, hour=10))
+    iid = info["intent_id"]
+    assert _code_counts(app, iid) == (1, 1, 1)
+
+    # Sends 1 -> 2: one winner, the losers meet its fresh cooldown.
+    _age_codes_past_cooldown(app, iid)
+    results = _concurrent_resends(app, iid)
+    assert _codes_of(results) == ["resend_cooldown"] * (RESEND_RACERS - 1) + ["sent"], \
+        [(r.status_code, r.text[:80]) for r in results]
+    assert all(r.headers.get("Retry-After") for r in results if r.status_code == 429)
+    assert _code_counts(app, iid) == (2, 1, 2)
+
+    # Sends 3 and 4, one at a time.
+    for _ in range(2):
+        _age_codes_past_cooldown(app, iid)
+        assert c.post(f"/api/v1/booking/intents/{iid}/resend-code").status_code == 200
+    assert _code_counts(app, iid) == (4, 1, 4)
+
+    # Send 5 is the last: one winner, the losers meet the send cap.
+    _age_codes_past_cooldown(app, iid)
+    results = _concurrent_resends(app, iid)
+    assert _codes_of(results) == ["code_sends_exhausted"] * (RESEND_RACERS - 1) + ["sent"], \
+        [(r.status_code, r.text[:80]) for r in results]
+    assert _code_counts(app, iid) == (5, 1, 5)
+
+    # After the cap: none.
+    _age_codes_past_cooldown(app, iid)
+    results = _concurrent_resends(app, iid)
+    assert _codes_of(results) == ["code_sends_exhausted"] * RESEND_RACERS
+    assert _code_counts(app, iid) == (5, 1, 5)
+
+
 # DONE-7: double-submit replay ------------------------------------------------------
 
 def test_7_double_submit_replay(committed_client, app):

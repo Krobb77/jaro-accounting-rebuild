@@ -279,7 +279,24 @@ def booking_verify_code(intent_id: str, body: VerifyCodeRequest, request: Reques
     dependencies=[Depends(rate_limit_dependency("booking.intents"))],
 )
 def booking_resend_code(intent_id: str, request: Request, db=DB):
-    return booking_lib.resend_code(db, intent_id=intent_id)
+    locks = _locks(request)
+    # Serialize code issue per intent: issue_booking_code's send count, 60 s
+    # cooldown check and insert are a read-then-write, so concurrent resends
+    # all passed the checks unlocked (bypassing cooldown and MAX_CODE_SENDS).
+    code_key = advisory.advisory_key("booking-code", intent_id)
+    # Fresh snapshot BEFORE the acquire, as in booking_confirm: a rollback
+    # after acquiring would end the transaction and release
+    # pg_advisory_xact_lock at once. Nothing has been read or written yet.
+    db.rollback()
+    with locks.acquire(db, code_key):
+        result = booking_lib.resend_code(db, intent_id=intent_id)
+        # Commit INSIDE the lock (held until commit on Postgres, until context
+        # exit on SQLite's threading backend): the next acquirer sees the new
+        # row and gets the cooldown / send-cap error. get_db's trailing commit
+        # is then a no-op. Errors raised above leave the transaction for
+        # get_db to roll back; nothing was written.
+        db.commit()
+        return result
 
 
 @router.post(
