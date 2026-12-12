@@ -10,7 +10,7 @@ runs there. These tests run it for real and are SKIPPED unless
 G1 still holds: the URL is used only to CREATE and DROP a uniquely named
 scratch database (``jaro_t_<random>``); no test touches the database the URL
 itself names, and DATABASE_URL is not read. The connecting role needs
-CREATEDB and the right to create the ``citext`` extension.
+CREATEDB (citext is a trusted extension, so the database owner can create it).
 
 Each simulated request follows the verify route: its own session,
 ``verify_booking_code`` (or ``verify_code``), set ``code_verified_at`` on ok,
@@ -71,11 +71,8 @@ def pg_engine():
     conn.execute(text(f"CREATE DATABASE {name} ENCODING 'UTF8' TEMPLATE template0"))
     url = admin_url.set(database=name)
     try:
-        scratch = create_engine(url, isolation_level="AUTOCOMMIT")
-        with scratch.connect() as c:
-            # The migrations use CITEXT but do not create the extension.
-            c.execute(text("CREATE EXTENSION IF NOT EXISTS citext"))
-        scratch.dispose()
+        # A fresh database with no extensions: migrating it is itself the
+        # first check (0001 must create citext, which CIText columns need).
         cfg = Config()
         cfg.set_main_option("script_location", os.path.join(BACKEND_DIR, "alembic"))
         # "%" is ConfigParser interpolation; escape the URL-quoted characters.
@@ -190,6 +187,15 @@ def _advisory_locks_held(pg_engine):
 
 def _wrong(raw):
     return "000000" if raw != "000000" else "111111"
+
+
+def test_migrations_install_citext_on_a_fresh_database(pg_engine):
+    with pg_engine.connect() as c:
+        assert c.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'citext'")).scalar() == 1
+        assert c.execute(text(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_name = 'portal_users' AND column_name = 'email'"
+        )).scalar() == "USER-DEFINED"  # citext
 
 
 def test_backend_is_postgres(pg_engine):

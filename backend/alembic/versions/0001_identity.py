@@ -157,6 +157,11 @@ def _tables():
 
 
 def upgrade() -> None:
+    if op.get_context().dialect.name == "postgresql":
+        # CIText renders as CITEXT on Postgres, which needs the extension.
+        # Trusted since PostgreSQL 13, so a non-superuser with CREATE on the
+        # database can create it. Not dropped on downgrade: database-wide.
+        op.execute("CREATE EXTENSION IF NOT EXISTS citext")
     tables = _tables()
     for table in tables:
         create_table_idempotent(op, table)
