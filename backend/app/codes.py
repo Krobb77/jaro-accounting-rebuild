@@ -18,7 +18,6 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from . import advisory
 from .db import constant_time_compare, sha256_hex, utcnow, new_uuid7
 from .models import SmsCode
 
@@ -55,8 +54,6 @@ def issue_code(
     user_id: str | None = None,
     ttl_minutes: int = CODE_TTL_MINUTES,
     max_attempts: int = CODE_MAX_ATTEMPTS,
-    lock_backend: advisory.AdvisoryLockBackend | None = None,
-    supersede_prior: bool = True,
 ) -> str:
     """Issue a code; returns the RAW code (the caller delivers it).
 
@@ -70,18 +67,17 @@ def issue_code(
     thash = target_hash(target)
     raw = new_code()
     now = utcnow()
-    if supersede_prior:
-        owner = (SmsCode.booking_id == booking_id if booking_id is not None
-                 else SmsCode.user_id == user_id)
-        prior = db.execute(
-            select(SmsCode).where(
-                SmsCode.scope == scope,
-                owner,
-                SmsCode.consumed_at.is_(None),
-            )
-        ).scalars()
-        for row in prior:
-            row.consumed_at = now
+    owner = (SmsCode.booking_id == booking_id if booking_id is not None
+             else SmsCode.user_id == user_id)
+    prior = db.execute(
+        select(SmsCode).where(
+            SmsCode.scope == scope,
+            owner,
+            SmsCode.consumed_at.is_(None),
+        )
+    ).scalars()
+    for row in prior:
+        row.consumed_at = now
     db.add(
         SmsCode(
             id=new_uuid7(),

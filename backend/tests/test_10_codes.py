@@ -16,13 +16,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from sqlalchemy import select as sa_select
 from sqlalchemy import text as sa_text
 
-from app import advisory, codes  # noqa: E402
+from app import codes  # noqa: E402
 from app.db import new_uuid7, utcnow  # noqa: E402
 from app.models import Booking, PortalUser, SmsCode  # noqa: E402
-
-
-def _locks():
-    return advisory.ThreadingAdvisoryLockBackend()
 
 
 def _booking_id(db):
@@ -58,7 +54,7 @@ def _newest(db, booking_id):
 def test_happy_path_and_replay_rejected(db):
     b1 = _booking_id(db)
     raw = codes.issue_code(db, scope="booking_verify", target="Guest@Example.com",
-                           booking_id=b1, lock_backend=_locks())
+                           booking_id=b1)
     assert len(raw) == 6 and raw.isdigit()
     row = _newest(db, b1)
     result = codes.check_candidate(db, row, raw, utcnow())
@@ -72,7 +68,7 @@ def test_happy_path_and_replay_rejected(db):
 def test_five_wrong_attempts_kills_code(db):
     b2 = _booking_id(db)
     raw = codes.issue_code(db, scope="booking_verify", target="victim@example.com",
-                           booking_id=b2, lock_backend=_locks())
+                           booking_id=b2)
     wrong = "000000" if raw != "000000" else "111111"
     row = _newest(db, b2)
     reasons = [codes.check_candidate(db, row, wrong, utcnow()).reason for _ in range(5)]
@@ -87,7 +83,7 @@ def test_five_wrong_attempts_kills_code(db):
 def test_expired_code_rejected(db):
     u1 = _user_id(db)
     raw = codes.issue_code(db, scope="mfa_sms", target="+17782274891", user_id=u1,
-                           ttl_minutes=10, lock_backend=_locks())
+                           ttl_minutes=10)
     # Backdate past the TTL.
     db.execute(
         sa_text("UPDATE sms_codes SET expires_at = :past"),
@@ -106,8 +102,7 @@ def test_check_candidate_consumed_wins_over_expired(db):
     """The per-row rule: an already consumed row is ``code_consumed`` whatever
     its age, and judging it never rewrites ``consumed_at``."""
     u2 = _user_id(db)
-    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274892", user_id=u2,
-                           lock_backend=_locks())
+    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274892", user_id=u2)
     row = db.execute(sa_select(SmsCode)).scalars().one()
     used_at = utcnow() - timedelta(minutes=20)
     row.consumed_at = used_at
@@ -121,7 +116,7 @@ def test_check_candidate_consumed_wins_over_expired(db):
 def test_code_storage_is_digest_only(db):
     b3 = _booking_id(db)
     raw = codes.issue_code(db, scope="booking_verify", target="digest@example.com",
-                           booking_id=b3, lock_backend=_locks())
+                           booking_id=b3)
     row = db.execute(
         sa_text("SELECT code_hash, target_hash FROM sms_codes")
     ).fetchall()
@@ -133,9 +128,9 @@ def test_code_storage_is_digest_only(db):
 def test_resend_supersedes_prior_code(db):
     b4 = _booking_id(db)
     first = codes.issue_code(db, scope="booking_verify", target="re@example.com",
-                             booking_id=b4, lock_backend=_locks())
+                             booking_id=b4)
     second = codes.issue_code(db, scope="booking_verify", target="re@example.com",
-                              booking_id=b4, lock_backend=_locks())
+                              booking_id=b4)
     assert first != second
     rows = db.execute(
         sa_select(SmsCode).where(SmsCode.booking_id == b4).order_by(SmsCode.created_at)
