@@ -17,12 +17,34 @@ from sqlalchemy import select as sa_select
 from sqlalchemy import text as sa_text
 
 from app import advisory, codes  # noqa: E402
-from app.db import utcnow  # noqa: E402
-from app.models import SmsCode  # noqa: E402
+from app.db import new_uuid7, utcnow  # noqa: E402
+from app.models import Booking, PortalUser, SmsCode  # noqa: E402
 
 
 def _locks():
     return advisory.ThreadingAdvisoryLockBackend()
+
+
+def _booking_id(db):
+    """A real bookings row: sms_codes.booking_id is a foreign key, which
+    PostgreSQL enforces (SQLite here does not)."""
+    start = utcnow().replace(microsecond=0) + timedelta(days=30)
+    b = Booking(id=new_uuid7(), reference_number="T" + new_uuid7()[-12:],
+                event_code="free-30-min-consultation", slot_start=start,
+                slot_end=start + timedelta(minutes=30), guest_timezone="America/Regina",
+                guest_name="Code Test", guest_email="code-test@example.com", payload_hash="0" * 64)
+    db.add(b)
+    db.flush()
+    return b.id
+
+
+def _user_id(db):
+    """A real portal_users row, for sms_codes.user_id (a foreign key)."""
+    u = PortalUser(id=new_uuid7(), role="client", email=f"code-{new_uuid7()[-12:]}@example.com",
+                   password_hash="x", status="active")
+    db.add(u)
+    db.flush()
+    return u.id
 
 
 def _newest(db, booking_id):
@@ -34,10 +56,11 @@ def _newest(db, booking_id):
 
 
 def test_happy_path_and_replay_rejected(db):
+    b1 = _booking_id(db)
     raw = codes.issue_code(db, scope="booking_verify", target="Guest@Example.com",
-                           booking_id="b1", lock_backend=_locks())
+                           booking_id=b1, lock_backend=_locks())
     assert len(raw) == 6 and raw.isdigit()
-    row = _newest(db, "b1")
+    row = _newest(db, b1)
     result = codes.check_candidate(db, row, raw, utcnow())
     assert result.ok and result.reason == "ok"
     assert row.consumed_at is not None
@@ -47,10 +70,11 @@ def test_happy_path_and_replay_rejected(db):
 
 
 def test_five_wrong_attempts_kills_code(db):
+    b2 = _booking_id(db)
     raw = codes.issue_code(db, scope="booking_verify", target="victim@example.com",
-                           booking_id="b2", lock_backend=_locks())
+                           booking_id=b2, lock_backend=_locks())
     wrong = "000000" if raw != "000000" else "111111"
-    row = _newest(db, "b2")
+    row = _newest(db, b2)
     reasons = [codes.check_candidate(db, row, wrong, utcnow()).reason for _ in range(5)]
     assert reasons[:4] == ["invalid_code"] * 4
     assert reasons[4] == "code_attempts_exceeded"
@@ -61,7 +85,8 @@ def test_five_wrong_attempts_kills_code(db):
 
 
 def test_expired_code_rejected(db):
-    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274891", user_id="u1",
+    u1 = _user_id(db)
+    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274891", user_id=u1,
                            ttl_minutes=10, lock_backend=_locks())
     # Backdate past the TTL.
     db.execute(
@@ -69,7 +94,7 @@ def test_expired_code_rejected(db):
         {"past": utcnow() - timedelta(minutes=1)},
     )
     db.flush()
-    row = db.execute(sa_select(SmsCode).where(SmsCode.user_id == "u1")).scalars().one()
+    row = db.execute(sa_select(SmsCode).where(SmsCode.user_id == u1)).scalars().one()
     db.refresh(row)
     now = utcnow()
     r = codes.check_candidate(db, row, raw, now)
@@ -80,7 +105,8 @@ def test_expired_code_rejected(db):
 def test_check_candidate_consumed_wins_over_expired(db):
     """The per-row rule: an already consumed row is ``code_consumed`` whatever
     its age, and judging it never rewrites ``consumed_at``."""
-    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274892", user_id="u2",
+    u2 = _user_id(db)
+    raw = codes.issue_code(db, scope="mfa_sms", target="+17782274892", user_id=u2,
                            lock_backend=_locks())
     row = db.execute(sa_select(SmsCode)).scalars().one()
     used_at = utcnow() - timedelta(minutes=20)
@@ -93,8 +119,9 @@ def test_check_candidate_consumed_wins_over_expired(db):
 
 
 def test_code_storage_is_digest_only(db):
+    b3 = _booking_id(db)
     raw = codes.issue_code(db, scope="booking_verify", target="digest@example.com",
-                           booking_id="b3", lock_backend=_locks())
+                           booking_id=b3, lock_backend=_locks())
     row = db.execute(
         sa_text("SELECT code_hash, target_hash FROM sms_codes")
     ).fetchall()
@@ -104,16 +131,17 @@ def test_code_storage_is_digest_only(db):
 
 
 def test_resend_supersedes_prior_code(db):
+    b4 = _booking_id(db)
     first = codes.issue_code(db, scope="booking_verify", target="re@example.com",
-                             booking_id="b4", lock_backend=_locks())
+                             booking_id=b4, lock_backend=_locks())
     second = codes.issue_code(db, scope="booking_verify", target="re@example.com",
-                              booking_id="b4", lock_backend=_locks())
+                              booking_id=b4, lock_backend=_locks())
     assert first != second
     rows = db.execute(
-        sa_select(SmsCode).where(SmsCode.booking_id == "b4").order_by(SmsCode.created_at)
+        sa_select(SmsCode).where(SmsCode.booking_id == b4).order_by(SmsCode.created_at)
     ).scalars().all()
     assert len(rows) == 2
     assert rows[0].consumed_at is not None  # superseded
     assert codes.check_candidate(db, rows[0], first, utcnow()).reason == "code_consumed"
-    assert _newest(db, "b4") is rows[1]
+    assert _newest(db, b4) is rows[1]
     assert codes.check_candidate(db, rows[1], second, utcnow()).ok
