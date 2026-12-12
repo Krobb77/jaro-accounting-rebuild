@@ -122,25 +122,39 @@ def verify_code(
         )
         if row is None:
             return CodeResult(False, "code_consumed")
-        if row.expires_at <= now:
-            row.consumed_at = now
-            db.flush()
-            return CodeResult(False, "code_expired")
-        if not constant_time_compare(code_digest(code.strip()), row.code_hash):
-            row.attempts += 1
-            if row.attempts >= row.max_attempts:
-                row.consumed_at = now
-                db.flush()
-                # Security-critical: persist the kill even though the caller
-                # will fail the request (see _consume_login_challenge for the
-                # rationale — brute-force protection must survive rollback).
-                db.commit()
-                return CodeResult(False, "code_attempts_exceeded")
-            db.flush()
-            # Same rationale: the attempt counter must survive the caller's
-            # rollback, or wrong guesses are free.
-            db.commit()
-            return CodeResult(False, "invalid_code")
+        return check_candidate(db, row, code, now)
+
+
+def check_candidate(db, row: SmsCode, code: str, now) -> CodeResult:
+    """Judge one candidate code row: the per-row rule shared by every lookup.
+
+    The caller owns the lookup and holds its advisory lock. Expired -> consume
+    and ``code_expired``; already consumed -> ``code_consumed``; wrong guess ->
+    ``attempts += 1``, and the guess that reaches ``max_attempts`` kills the
+    code (``code_attempts_exceeded``); otherwise ``invalid_code``. Right guess
+    -> consume and ``ok``.
+    """
+    if row.expires_at <= now:
         row.consumed_at = now
         db.flush()
-        return CodeResult(True, "ok")
+        return CodeResult(False, "code_expired")
+    if row.consumed_at is not None:
+        return CodeResult(False, "code_consumed")
+    if not constant_time_compare(code_digest(code.strip()), row.code_hash):
+        row.attempts += 1
+        if row.attempts >= row.max_attempts:
+            row.consumed_at = now
+            db.flush()
+            # Security-critical: persist the kill even though the caller
+            # will fail the request (see _consume_login_challenge for the
+            # rationale — brute-force protection must survive rollback).
+            db.commit()
+            return CodeResult(False, "code_attempts_exceeded")
+        db.flush()
+        # Same rationale: the attempt counter must survive the caller's
+        # rollback, or wrong guesses are free.
+        db.commit()
+        return CodeResult(False, "invalid_code")
+    row.consumed_at = now
+    db.flush()
+    return CodeResult(True, "ok")

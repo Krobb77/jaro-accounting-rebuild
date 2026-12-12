@@ -518,24 +518,11 @@ def verify_booking_code(db, *, booking_id: str, email: str, code: str,
             return VerifyOutcome(False, "invalid_code")
         if row.attempts >= row.max_attempts:
             return VerifyOutcome(False, "code_attempts_exceeded")
-        if row.expires_at <= now:
-            row.consumed_at = now
-            db.flush()
-            return VerifyOutcome(False, "code_expired")
-        if row.consumed_at is not None:
+        result = codes.check_candidate(db, row, code, now)
+        if result.reason == "code_consumed":
             # Already consumed (verified or superseded): replay rejected.
             return VerifyOutcome(False, "invalid_code")
-        if not constant_time_compare(codes.code_digest(code.strip()), row.code_hash):
-            row.attempts += 1
-            if row.attempts >= row.max_attempts:
-                row.consumed_at = now
-                db.flush()
-                return VerifyOutcome(False, "code_attempts_exceeded")
-            db.flush()
-            return VerifyOutcome(False, "invalid_code")
-        row.consumed_at = now
-        db.flush()
-        return VerifyOutcome(True, "ok")
+        return VerifyOutcome(result.ok, result.reason)
 
 
 # --- intents ------------------------------------------------------------------
