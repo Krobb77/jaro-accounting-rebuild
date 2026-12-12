@@ -265,21 +265,46 @@ capture mail, A1 envelope. Table count is now **31** (was 29).
    let the race loser miss the winner's commit. The confirm route now
    holds `advisory_key("booking-slot", slot_start)` across the whole
    confirm **including `db.commit()` inside the lock**, plus a
-   `db.rollback()` right after acquiring (fresh snapshot on SQLite,
-   no-op on Postgres). `confirm_booking` documents the caller-holds
-   contract instead of taking the lock itself. Loser → clean 409
+   `db.rollback()` for a fresh snapshot (SQLite pins it at the first
+   SELECT). That rollback must come **before** the acquire: it was first
+   written right after acquiring on the belief that it was a no-op on
+   Postgres, but it is not — ending the transaction releases
+   `pg_advisory_xact_lock` at once, and two concurrent confirms both
+   succeeded on PostgreSQL. Fixed in f1b991e (confirm) and e814edd
+   (`portal.issue_invoice`, same pattern). `confirm_booking` documents
+   the caller-holds contract instead of taking the lock itself. Loser → clean 409
    `slot_taken`; a confirmed intent re-submitted maps to the same 409
    (`load_intent(..., confirmed_is_taken=True)`).
-5. **`calendar_sync_state` table (migration 0011, D-31).** Real gap
+5. **Route-held code-issue lock across commit (resend race fix).**
+   `issue_booking_code`'s send count, 60 s cooldown check and insert are
+   a read-then-write with no row to lock, so concurrent resends for one
+   intent all passed the checks and each sent a code, bypassing the
+   cooldown and `MAX_CODE_SENDS`. The resend route now holds
+   `advisory_key("booking-code", intent_id)` across `resend_code`
+   **including `db.commit()` inside the lock**, so the next acquirer
+   sees the winner's new row and gets the same 429 `resend_cooldown` a
+   too-early resend gets (or 429 `code_sends_exhausted` when the winner
+   used the last send). Held through the commit for the item-4 reason:
+   the threading backend releases at context exit, so an earlier
+   release would let a loser read before the winner's row is visible;
+   on Postgres the xact lock ends with the commit anyway. The fresh
+   snapshot (`db.rollback()`) comes **before** the acquire, never
+   after, because a rollback after acquiring releases
+   `pg_advisory_xact_lock` (item 4). `resend_code` documents the
+   caller-holds contract. `create_intent` takes no lock: its code is
+   for a booking row that no other transaction can see before the
+   commit; `reschedule_booking` issues no code. Test: test_16
+   `test_6b_concurrent_resends_issue_one_code`, on both databases.
+6. **`calendar_sync_state` table (migration 0011, D-31).** Real gap
    found in testing: an empty-but-fresh calendar sync left no
    `calendar_blocks` rows, so the staleness gate read "never synced"
    → permanent fail-closed 503. The gate now reads
    `calendar_sync_state.last_ok_at`; the worker records sync errors
    too.
-6. **Cancellation-notice email template (new).** EMAIL_TEMPLATES §5
+7. **Cancellation-notice email template (new).** EMAIL_TEMPLATES §5
    item 8 left it to booking; written following the §1 skeleton (one
    link set for the guest, none for the owner, honest vocabulary).
-7. **Intent supersede (`supersedes_intent_id`).** The plan's
+8. **Intent supersede (`supersedes_intent_id`).** The plan's
    change-link rules (email change → new verification, same slot) are
    unimplementable otherwise: the guest's own previous pending intent
    holds the slot and would 409 the re-submit, stranding the hold
@@ -290,12 +315,12 @@ capture mail, A1 envelope. Table count is now **31** (was 29).
    immediately. Superseding a consumed intent → 410. No shared
    "replace intent" primitive existed (intents are immutable), hence
    the narrow custom path with audit detail.
-8. **Idempotency replay stores raw manage URLs.** The confirm
+9. **Idempotency replay stores raw manage URLs.** The confirm
    idempotency record's `result` keeps the full manage URLs so a
    replayed key renders an identical thank-you page. Deliberate B6
    trade-off, documented: the outbox snapshot must contain the raw URL
    for the E2 render.
-9. **Test-only fixes:** migration-head test updated to `0011`; the A1
+10. **Test-only fixes:** migration-head test updated to `0011`; the A1
    envelope inventory test allowlists `GET /api/v1/booking/config`
    (legitimately parameterless-200).
 
