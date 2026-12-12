@@ -297,13 +297,16 @@ def booking_confirm(body: ConfirmRequest, request: Request, db=DB):
     if probe is None:
         raise ApiError("booking_not_found")
     slot_key = advisory.advisory_key("booking-slot", probe.slot_start.isoformat())
+    # Fresh snapshot for the read under the lock: on SQLite a session's first
+    # SELECT pins its read snapshot, so a loser that read before the winner's
+    # commit would otherwise re-read stale state even while holding the lock.
+    # No writes have happened yet — the rollback is safe. It must come BEFORE
+    # the acquire: pg_advisory_xact_lock is released when the transaction
+    # ends, so a rollback after acquiring released the lock at once on
+    # Postgres. (The threading backend runs no SQL, so on SQLite the first
+    # SELECT inside the lock still starts the snapshot.)
+    db.rollback()
     with locks.acquire(db, slot_key):
-        # Fresh snapshot after the lock: on SQLite a session's first SELECT
-        # pins its read snapshot, so a loser that read before the winner's
-        # commit would otherwise re-read stale state even while holding the
-        # lock. No writes have happened yet — the rollback is safe. (On
-        # Postgres/READ COMMITTED this is a semantic no-op.)
-        db.rollback()
         payload = {"intent_id": body.intent_id}
         try:
             payload_hash = idem.begin(db, route="booking.confirm", client_key=key, payload=payload)
